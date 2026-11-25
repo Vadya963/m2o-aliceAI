@@ -15,6 +15,16 @@ const steamIndex   = new Map();  // steamId -> логин (для автозап
 const lastAttempt  = new Map();  // анти-спам: steamId -> timestamp
 const ATTEMPT_COOLDOWN = 1000;
 
+// логины, которым разрешено убивать других игроков (/kill <логин>)
+const ADMIN_LOGINS = new Set([
+  // "ваш_логин",
+]);
+
+// кэш последних валидных позиций: steamId -> { x, y, z }
+const lastPositions = new Map();
+const POS_CACHE_MS = 30 * 1000; // обновляем кэш раз в 30 секунд
+let posCacheTimer = -1;
+
 // ---------- XML ----------
 
 function escapeXml(value) {
@@ -163,7 +173,7 @@ function handleChat(player, payload) {
     const rest = text.slice(1 + cmd.length).trim();
 
     if (cmd === "help") {
-      sendNotice(player, "Команды: /me <действие>; /pm <логин> <текст>; /help; /give <предмет>");
+      sendNotice(player, "Команды: /me <действие>; /pm <логин> <текст>; /kill [логин]; /help; /give <предмет>");
       return;
     }
 
@@ -208,6 +218,33 @@ function handleChat(player, payload) {
       return;
     }
 
+    if (cmd === "kill") {
+      if (!loginOf(player)) return sendNotice(player, "Сначала авторизуйтесь.");
+      const [targetName] = rest.split(/\s+/);
+
+      // /kill без аргумента — умереть самому
+      if (!targetName) {
+        if (!killPlayer(player)) return sendNotice(player, "Не удалось выполнить.");
+        return;
+      }
+
+      // /kill <логин> — только для админов
+      if (!ADMIN_LOGINS.has(loginOf(player))) {
+        return sendNotice(player, "Убийство других игроков доступно только админам.");
+      }
+      let target = null;
+      for (const other of World.players) {
+        if (loginOf(other) === targetName.toLowerCase()) { target = other; break; }
+      }
+      if (!target) return sendNotice(player, `Игрок «${targetName}» не найден.`);
+      if (target === player) return killPlayer(player);
+      if (deadPlayers.has(target.steamId)) return sendNotice(player, "Игрок уже мёртв.");
+      if (!killPlayer(target)) return sendNotice(player, "Не удалось выполнить.");
+      broadcastLine("system", "", `${targetName} убит администратором.`);
+      console.log(`[kill] ${loginOf(player)} убил ${targetName}`);
+      return;
+    }
+
     sendNotice(player, "Неизвестная команда. /help — список команд.");
     return;
   }
@@ -248,9 +285,20 @@ Events.on("playerConnect", (player) => {
 Events.on("playerDisconnect", (player) => {
   flushInventory(player);
   const pl = loginOf(player);
-  if (pl) savePositionXML(pl, player);
+  if (pl && !deadPlayers.has(player.steamId)) {
+    if (isValidPosition(player.position)) {
+      savePositionXML(pl, player);
+    } else if (lastPositions.has(player.steamId)) {
+      // движок уже отдал нули — пишем кэшированную позицию
+      const c = lastPositions.get(player.steamId);
+      writePositionXML(pl, c.x, c.y, c.z);
+      console.log(`[position] ${pl}: живое чтение дало нули, записана кэшированная позиция`);
+    }
+  }
   authenticated.delete(player.steamId);
   lastAttempt.delete(player.steamId);
+  deadPlayers.delete(player.steamId);
+  lastPositions.delete(player.steamId);
 });
 
 Events.onClient("auth:action", (player, raw) => {
@@ -352,7 +400,7 @@ const INV_SAVE_MS     = 5 * 60 * 1000; // автосохранение раз в
 const ITEMS = {
   cola:   { name: "Кола",    stack: 8, desc: "Газировка. Утоляет жажду.",   drink: 35, food: 0,  health: 0  },
   hotdog: { name: "Хот-дог", stack: 8, desc: "Уличная еда Empire Bay.",     drink: 5,  food: 40, health: 0  },
-  medkit: { name: "Аптечка", stack: 4, desc: "Первая помощь.",              drink: 0,  food: 0,  health: 50 },
+  medkit: { name: "Аптечка", stack: 4, desc: "Первая помощь.",              drink: 0,  food: 0,  health: 720 },
   watch:  { name: "Часы",    stack: 1, desc: "Показывают время сервера.",   watch: true },
 };
 
@@ -495,7 +543,7 @@ function useItem(player, inv, slot) {
   if (meta.health) {
     let healed = false;
     try {
-      player.setHealth(player.getHealth() + meta.health);
+      player.setHealth(meta.health);
       healed = true;
     } catch (e) { /* в этой сборке API здоровья недоступно */ }
     sendNotice(player, healed ? "Вы использовали аптечку. Здоровье восстановлено." : "Вы использовали аптечку.");
@@ -527,7 +575,25 @@ Events.onClient("inv:action", (player, raw) => {
   if (!it) return;
   const meta = ITEMS[it.id];
 
-  if (data.action === "use") {
+  if (data.action === "move") {
+    const to = Math.floor(Number(data.to));
+    if (!(to >= 0 && to < INVENTORY_SLOTS) || to === slot) return;
+    const dst = inv.slots[to];
+    if (dst && dst.id === it.id) {
+      const take = Math.min(meta.stack - dst.count, it.count);
+      if (take > 0) {          // докидываем в неполный стек того же предмета
+        dst.count += take;
+        it.count -= take;
+        if (it.count <= 0) inv.slots[slot] = null;
+      } else {                 // стек-приёмник полон — меняем местами
+        inv.slots[slot] = dst;
+        inv.slots[to] = it;
+      }
+    } else {                   // пустой слот или другой предмет — перенос/обмен
+      inv.slots[to] = it;
+      inv.slots[slot] = dst || null;
+    }
+  } else if (data.action === "use") {
     useItem(player, inv, slot);
   } else if (data.action === "drop") {
     inv.slots[slot] = null;
@@ -578,11 +644,22 @@ function startInvTimers() {
       });
     }, POS_SAVE_MS);
   }
+
+  if (posCacheTimer < 0) {
+    posCacheTimer = setInterval(() => {
+      World.players.forEach((p) => {
+        if (deadPlayers.has(p.steamId)) return;
+        const pos = p.position;
+        if (isValidPosition(pos)) lastPositions.set(p.steamId, { x: pos.x, y: pos.y, z: pos.z });
+      });
+    }, POS_CACHE_MS);
+  }
 }
 
 function stopInvTimers() {
   if (invTickTimer >= 0) { clearInterval(invTickTimer); invTickTimer = -1; }
   if (invSaveTimer >= 0) { clearInterval(invSaveTimer); invSaveTimer = -1; }
+  if (posCacheTimer >= 0) { clearInterval(posCacheTimer); posCacheTimer = -1; }
 }
 
 // ============================================================
@@ -592,10 +669,17 @@ function stopInvTimers() {
 const POS_SAVE_MS = 5 * 60 * 1000; // раз в 5 минут — вместе с инвентарём
 let posSaveTimer = -1;
 
+function isValidPosition(p) {
+  if (!p) return false;
+  if (![p.x, p.y, p.z].every((v) => typeof v === "number" && isFinite(v))) return false;
+  // ровный ноль по всем осям — «отцепленный» объект игрока при выходе
+  return !(Math.abs(p.x) < 0.01 && Math.abs(p.y) < 0.01 && Math.abs(p.z) < 0.01);
+}
+
 function savePositionXML(login, player) {
   try {
     const p = player.position;
-    if (!p || ![p.x, p.y, p.z].every((v) => typeof v === "number" && isFinite(v))) return; // ещё не в мире
+    if (!isValidPosition(p)) return; // мусор, нули или игрок ещё не в мире
 
     const r = player.rotation;
     // чтение возвращает кватернион: x, y, z, w
@@ -620,8 +704,36 @@ function savePositionXML(login, player) {
       xml = xml.replace(/<\/account>/, block + "\n</account>");
     }
     fs.writeFileSync(file, xml, "utf8");
+
+    // позиция валидна — запоминаем в кэш для дисконнекта
+    lastPositions.set(player.steamId, { x: p.x, y: p.y, z: p.z });
   } catch (e) {
     console.error(`[position] ошибка сохранения «${login}»: ${e}`);
+  }
+}
+
+function writePositionXML(login, x, y, z) {
+  try {
+    const file = accountPath(login);
+    let xml;
+    try { xml = fs.readFileSync(file, "utf8"); } catch (e) { return; }
+
+    const block =
+      `<position>\n` +
+      `    <x>${x.toFixed(2)}</x>\n` +
+      `    <y>${y.toFixed(2)}</y>\n` +
+      `    <z>${z.toFixed(2)}</z>\n` +
+      `    <rot x="0.000000" y="0.000000" z="0.000000" w="1.000000"/>\n` +
+      `  </position>`;
+
+    if (/<position>[\s\S]*?<\/position>/.test(xml)) {
+      xml = xml.replace(/<position>[\s\S]*?<\/position>/, block);
+    } else {
+      xml = xml.replace(/<\/account>/, block + "\n</account>");
+    }
+    fs.writeFileSync(file, xml, "utf8");
+  } catch (e) {
+    console.error(`[position] ошибка записи «${login}»: ${e}`);
   }
 }
 
@@ -678,3 +790,53 @@ function restorePosition(player) {
 
   sendNotice(player, "Позиция восстановлена.");
 }
+
+// ============================================================
+//  Смерть · респавн в больнице Empire Bay
+// ============================================================
+
+const HOSPITAL = { x: -393.265, y: 905.334, z: -20.0026 };
+const RESPAWN_MS = 4000; // «оказание помощи», после — респавн
+const deadPlayers = new Set(); // steamId -> ждёт респавна
+
+function killPlayer(player) {
+  try {
+    if (typeof player.kill === "function") { player.kill(); return true; }
+  } catch (e) { /* пробуем запасной вариант */ }
+  try {
+    player.setHealth(0);
+    return true;
+  } catch (e) {
+    console.error(`[kill] не удалось убить игрока: ${e}`);
+    return false;
+  }
+}
+
+Events.on("playerDeath", (player) => {
+  const login = loginOf(player);
+  if (!login) return; // неавторизованных не обрабатываем
+
+  deadPlayers.add(player.steamId);
+  // кэш сразу указывает на больницу — не перетрёт её позицией трупа
+  lastPositions.set(player.steamId, { x: HOSPITAL.x, y: HOSPITAL.y, z: HOSPITAL.z });
+  // больница сразу в XML: даже если игрок выйдет, следующим входом он там
+  writePositionXML(login, HOSPITAL.x, HOSPITAL.y, HOSPITAL.z);
+  broadcastLine("system", "", `${login} погиб и доставлен в больницу.`);
+
+  setTimeout(() => {
+    if (!deadPlayers.has(player.steamId)) return; // вышел за эти 4 секунды
+    if (!loginOf(player)) { deadPlayers.delete(player.steamId); return; }
+
+    deadPlayers.delete(player.steamId);
+    try {
+      player.position = new Vector3(HOSPITAL.x, HOSPITAL.y, HOSPITAL.z);
+    } catch (e) {
+      try { player.spawn(HOSPITAL.x, HOSPITAL.y, HOSPITAL.z); } catch (e2) {
+        console.error(`[death] не удалось переместить ${login} в больницу: ${e2}`);
+        return;
+      }
+    }
+    try { player.setHealth(720); } catch (e) {}
+    sendNotice(player, "Вы очнулись в больнице Empire Bay.");
+  }, RESPAWN_MS);
+});

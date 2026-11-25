@@ -30,6 +30,17 @@
     display: flex; align-items: center; justify-content: center;
   }
   .slot:hover { border-color: #C9A227; }
+  .slot.full { cursor: grab; }
+
+  /* ---- призрак перетаскиваемого предмета ---- */
+  .drag-ghost {
+    position: fixed; z-index: 999; pointer-events: none;
+    opacity: .85; filter: drop-shadow(0 4px 6px rgba(0,0,0,.6));
+    display: flex; align-items: center; justify-content: center;
+  }
+  .drag-ghost img { width: 44px; height: 44px; }
+  .drag-ghost .fallback { color: #8D7B58; font-size: 26px; font-weight: bold; }
+  body.grabbing, body.grabbing * { cursor: grabbing !important; }
   .slot.sel { border-color: #FFD700; box-shadow: 0 0 8px rgba(255,215,0,.4); }
   .slot img { width: 44px; height: 44px; image-rendering: auto; }
   .slot .fallback { color: #8D7B58; font-size: 26px; font-weight: bold; }
@@ -94,7 +105,7 @@
           <div class="bar hunger"><span id="hunger-l">Сытость</span><div class="fill" id="hunger-f"></div></div>
           <div class="bar thirst"><span id="thirst-l">Жидкость</span><div class="fill" id="thirst-f"></div></div>
         </div>
-        <div class="hint">Esc — закрыть</div>
+        <div class="hint">ЛКМ — выбрать · ЛКМ+тянуть — переместить · Esc — закрыть</div>
       </div>
     </div>
     <div id="clock"></div>
@@ -142,8 +153,9 @@
     gridEl.innerHTML = "";
     for (let i = 0; i < SLOTS; i++) {
       const cell = document.createElement("div");
-      cell.className = "slot" + (i === selected ? " sel" : "");
       const it = slots[i];
+      cell.className = "slot" + (i === selected ? " sel" : "") + (it ? " full" : "");
+      cell.dataset.i = i;
       if (it) {
         cell.appendChild(iconNode(it.id, 44));
         if (it.count > 1) {
@@ -183,6 +195,80 @@
   document.getElementById("b-use").addEventListener("click",    () => sendAction("use"));
   document.getElementById("b-drop").addEventListener("click",    () => sendAction("drop"));
   document.getElementById("b-delete").addEventListener("click",  () => sendAction("delete"));
+
+  // ---------- перетаскивание предметов ----------
+  let dragFrom = -1;
+  let dragActive = false;
+
+  const ghost = document.createElement("div");
+  ghost.className = "drag-ghost";
+  ghost.style.display = "none";
+  document.body.appendChild(ghost);
+
+  function slotAt(x, y) {
+    const el = document.elementFromPoint(x, y);
+    const cell = el && el.closest ? el.closest(".slot") : null;
+    return cell ? Number(cell.dataset.i) : -1;
+  }
+
+  // та же логика, что на сервере: перенос, слияние стека, обмен
+  function applyMoveLocal(from, to) {
+    const src = slots[from], dst = slots[to];
+    if (!src || from === to) return;
+    if (dst && dst.id === src.id) {
+      const meta = items[src.id];
+      const stack = meta ? meta.stack : 99;
+      const take = Math.min(stack - dst.count, src.count);
+      if (take > 0) {
+        dst.count += take;
+        src.count -= take;
+        if (src.count <= 0) slots[from] = null;
+        return;
+      }
+      // приёмник полон — падаем в обычный обмен местами
+    }
+    slots[to] = src;
+    slots[from] = dst || null;
+  }
+
+  gridEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    const cell = e.target.closest(".slot");
+    if (!cell) return;
+    const i = Number(cell.dataset.i);
+    if (!slots[i]) return;
+    dragFrom = i;
+    dragActive = false;
+  });
+
+  document.addEventListener("mousemove", (e) => {
+    if (dragFrom < 0) return;
+    if (!dragActive) {
+      dragActive = true;
+      ghost.innerHTML = "";
+      ghost.appendChild(iconNode(slots[dragFrom].id, 44));
+      ghost.style.display = "flex";
+      document.body.classList.add("grabbing");
+    }
+    ghost.style.left = (e.clientX + 8) + "px";
+    ghost.style.top  = (e.clientY + 8) + "px";
+  });
+
+  document.addEventListener("mouseup", (e) => {
+    if (dragFrom < 0) return;
+    const from = dragFrom;
+    dragFrom = -1;
+    if (!dragActive) return; // это был обычный клик — сработает выбор слота
+    dragActive = false;
+    ghost.style.display = "none";
+    document.body.classList.remove("grabbing");
+
+    const to = slotAt(e.clientX, e.clientY);
+    if (to < 0 || to === from) return;
+    applyMoveLocal(from, to);
+    call("inv:action", JSON.stringify({ action: "move", slot: from, to }));
+    render();
+  });
 
   // ---------- данные от сервера ----------
   function parse(raw) {
